@@ -73,6 +73,9 @@ pub(crate) struct GpmState {
     pub current: NodeId,
     pub nodes: Vec<NodeId>,
     pub rels: Vec<RelId>,
+    /// Quantified predicates reading later-declared names, deferred to
+    /// completion (`qpp::deferred_predicates_hold`).
+    pub deferred: Vec<qpp::DeferredQpp>,
 }
 
 /// One hop's on-state mutation (`push_hop`) and its exact undo (`pop`)
@@ -653,6 +656,9 @@ fn complete_state(gctx: &GpmCtx<'_>, path: &PathPattern, state: &mut GpmState) -
         &state.rels,
         &rung,
     );
+    if !qpp::deferred_predicates_hold(graph, &state.row, &state.deferred, params)? {
+        return Ok(false);
+    }
     if let Some(predicate) = path.where_clause.as_deref() {
         if !inline_predicate_holds(graph, &state.row, predicate, params)? {
             return Ok(false);
@@ -770,6 +776,7 @@ fn gpm_start_nodes(
                 current: id,
                 nodes,
                 rels: Vec::new(),
+                deferred: Vec::new(),
             });
         }
     }

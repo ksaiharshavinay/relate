@@ -30,6 +30,11 @@ struct QppCursor<'a> {
     /// group's entry — the per-iteration re-entry into the elements walk
     /// reads it, never re-resolves.
     filters: &'a [super::ElementFilter],
+    /// The predicates checked per hop ([`split_predicates`]).
+    eager: &'a [&'a Expr],
+    /// The predicates deferred to completion, shared by every accepted
+    /// state of this expansion; `None` when nothing is deferred.
+    deferred: Option<&'a Arc<DeferredPredicates>>,
 }
 
 /// One inlined allReduce's running state down a DFS branch: the fold, or
@@ -157,15 +162,12 @@ pub(super) fn gpm_expand_quantified(
     // the subpath variable — from the one spelling every consumer reads.
     let mut names = Vec::new();
     gpm_group_vocabulary(qpp, &mut names);
-    // A name a predicate of this quantification references that neither
-    // the entering row nor the quantification itself binds — a non-local
-    // singleton declared later in the pattern — reads as null inside the
-    // quantification (Neo4j-verified); binding it on the
-    // walk's base row states that once instead of the evaluator
-    // fabricating it (ADR-0335).
-    for name in qpp_unbound_predicate_names(qpp, &state.row, &names) {
-        state.row.insert(name, Value::Null);
-    }
+    // One classification of the quantification's predicates: those
+    // reading a name neither the entering row nor the group binds — a
+    // non-local singleton declared later in the pattern — are deferred out
+    // of the per-hop check and ride every accepted state to completion
+    // (`deferred_predicates_hold`); the rest run per hop.
+    let (eager, deferred) = split_predicates(qpp, &state.row, &names);
     // The group accumulators, one entry per vocabulary name **in the
     // vocabulary's order** (`gpm_group_vocabulary`: inner element names
     // in pattern order, the subpath variable last) — the order the
@@ -223,6 +225,8 @@ pub(super) fn gpm_expand_quantified(
             reduces,
             prebound: &prebound,
             filters,
+            eager: &eager,
+            deferred: deferred.as_ref(),
         },
         sink,
     )?;
@@ -243,32 +247,101 @@ fn qpp_predicates(qpp: &QuantifiedPathPattern) -> impl Iterator<Item = &Expr> {
         .chain(qpp.where_clause.as_ref())
 }
 
-/// The predicate-referenced names of `qpp` that `row` does not bind and the
-/// quantification's own group `names` will not bind — the later-declared
-/// non-local singletons [`gpm_expand_quantified`] binds to null.
-fn qpp_unbound_predicate_names(
-    qpp: &QuantifiedPathPattern,
+/// The quantification's deferred predicates and the group vocabulary they
+/// are re-evaluated under, built once per expansion
+/// ([`split_predicates`]) and shared by every state it accepts.
+pub(crate) struct DeferredPredicates {
+    predicates: Vec<Expr>,
+    names: Vec<String>,
+}
+
+/// One accepted state's claim on a quantification's deferred predicates:
+/// they run once per each of its `count` iterations at completion.
+#[derive(Clone)]
+pub(crate) struct DeferredQpp {
+    predicates: Arc<DeferredPredicates>,
+    count: u32,
+}
+
+/// The one classification of a quantification's predicates: the per-hop
+/// ones, and — when any reads a name that neither the entering `row` nor
+/// the group `names` binds (a later-declared non-local singleton) — the
+/// deferred ones, owned so they can ride the states to completion.
+fn split_predicates<'a>(
+    qpp: &'a QuantifiedPathPattern,
     row: &Row,
     names: &[String],
-) -> Vec<String> {
-    let mut vars = HashSet::new();
+) -> (Vec<&'a Expr>, Option<Arc<DeferredPredicates>>) {
+    let (mut eager, mut deferred) = (Vec::new(), Vec::new());
     for predicate in qpp_predicates(qpp) {
+        let mut vars = HashSet::new();
         relate_ir::expr_vars(predicate, &mut vars);
+        if vars
+            .iter()
+            .any(|name| !row.contains_key(name) && !names.contains(name))
+        {
+            deferred.push(predicate.clone());
+        } else {
+            eager.push(predicate);
+        }
     }
-    vars.into_iter()
-        .filter(|name| !row.contains_key(name) && !names.contains(name))
-        .collect()
+    let deferred = (!deferred.is_empty()).then(|| {
+        Arc::new(DeferredPredicates {
+            predicates: deferred,
+            names: names.to_vec(),
+        })
+    });
+    (eager, deferred)
 }
 
 fn gpm_qpp_iteration_predicates_ok(
     graph: &ExecGraph<'_>,
-    qpp: &QuantifiedPathPattern,
+    eager: &[&Expr],
     row: &Row,
     params: &BTreeMap<String, Value>,
 ) -> Result<bool> {
-    for predicate in qpp_predicates(qpp) {
+    for predicate in eager {
         if !crate::eval::predicate_value_holds(&eval(graph, row, predicate, params)?)? {
             return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The deferred predicates, evaluated at completion: each runs once per
+/// iteration the state accepted, against that iteration's element bindings
+/// (the group lists' i-th entries, which the accept bound on `row` for
+/// every vocabulary name) over the final row, where the later singletons
+/// are bound.
+pub(super) fn deferred_predicates_hold(
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    deferred: &[DeferredQpp],
+    params: &BTreeMap<String, Value>,
+) -> Result<bool> {
+    for claim in deferred {
+        let DeferredPredicates { predicates, names } = &*claim.predicates;
+        for i in 0..claim.count as usize {
+            let mut iteration_row = row.clone();
+            for name in names {
+                let Some(Value::List(list)) = row.get(name) else {
+                    panic!("an accepted quantified state binds every group name as a list");
+                };
+                let element = list
+                    .get(i)
+                    .expect("a group list holds one entry per accepted iteration");
+                iteration_row.insert(name.clone(), element.clone());
+            }
+            for predicate in predicates {
+                if !crate::eval::predicate_value_holds(&eval(
+                    graph,
+                    &iteration_row,
+                    predicate,
+                    params,
+                )?)? {
+                    return Ok(false);
+                }
+            }
         }
     }
     Ok(true)
@@ -299,9 +372,17 @@ fn gpm_qpp_dfs(
         reduces,
         prebound,
         filters,
+        eager,
+        deferred,
     } = cursor;
     if count >= qpp.min && !target_rejects_before_clone(gctx, state, target)? {
         let mut accepted = state.clone();
+        if let Some(shared) = deferred {
+            accepted.deferred.push(DeferredQpp {
+                predicates: Arc::clone(shared),
+                count,
+            });
+        }
         // The pre-bound group lists gate the accept: a branch whose
         // accumulated list differs from the pinned binding is dropped —
         // the legacy exact-trail rule (see `gpm_expand_quantified`).
@@ -364,6 +445,7 @@ fn gpm_qpp_dfs(
         current: state.current,
         nodes: local_start,
         rels: Vec::new(),
+        deferred: Vec::new(),
     };
     // The quantified operand's own walk never offers to the rider (its
     // states are iteration rows, not complete bindings — the accepted
@@ -374,7 +456,15 @@ fn gpm_qpp_dfs(
         if gctx.halted() {
             return Ok(());
         }
-        if !gpm_qpp_iteration_predicates_ok(graph, qpp, &iteration.row, params)? {
+        // A quantification nested in this one that deferred a predicate
+        // would need its iteration bindings re-nested under this group's
+        // lists; refuse rather than drop the predicate.
+        if !iteration.deferred.is_empty() {
+            return Err(relate_core::Error::semantic(
+                "a quantified predicate nested in another quantification cannot read a later-declared variable",
+            ));
+        }
+        if !gpm_qpp_iteration_predicates_ok(graph, eager, &iteration.row, params)? {
             return Ok(());
         }
         // PROFILE: one quantification hop taken — the store-read tally
@@ -439,6 +529,8 @@ fn gpm_qpp_dfs(
                 reduces: next_reduces,
                 prebound,
                 filters,
+                eager,
+                deferred,
             },
             sink,
         );
