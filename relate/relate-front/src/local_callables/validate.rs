@@ -535,7 +535,7 @@ pub(super) fn validate_local_call_sites(clauses: &[Clause], form: CallForm) -> R
             continue;
         };
         crate::validate::reject_aggregate_call_args(&call.args).map_err(walker_error)?;
-        crate::validate::reject_in_query_yield_star(call, form == CallForm::InQuery)
+        crate::validate::reject_in_query_yield_star(call, form != CallForm::Standalone)
             .map_err(walker_error)?;
     }
     Ok(())

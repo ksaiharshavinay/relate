@@ -14,7 +14,12 @@ impl Resolver {
     /// visits every expression slot of every other clause. Exhaustive over
     /// [`Clause`] on purpose -- a later clause variant that can carry an
     /// invocation fails compilation here instead of silently skipping it.
-    pub(super) fn visit_clauses(&mut self, clauses: &mut [Clause]) -> Result<()> {
+    ///
+    /// `unit_tail`: the list is a `CALL { … }` body, so a call that ends it
+    /// is a unit subquery -- its yielded names stay inside the body
+    /// (`CALL { CALL p() YIELD x }` adds no `x` to the enclosing row, so
+    /// sibling subqueries may yield the same name).
+    pub(super) fn visit_clauses(&mut self, clauses: &mut [Clause], unit_tail: bool) -> Result<()> {
         // The CALL composition rules (missing parentheses, a query ending
         // in `CALL … YIELD`, `YIELD *` beside other clauses) are judged on
         // the written call site: once the rewrite below replaces a local
@@ -27,8 +32,16 @@ impl Resolver {
         }) {
             validate::validate_local_call_sites(clauses, CallForm::InQuery)?;
         }
-        for clause in clauses {
+        let Some((last, init)) = clauses.split_last_mut() else {
+            return Ok(());
+        };
+        for clause in init {
             self.visit_clause(clause)?;
+        }
+        if unit_tail && matches!(last, Clause::CallProcedure(_)) {
+            self.rewrite_call_clause(last, CallForm::UnitTail)?;
+        } else {
+            self.visit_clause(last)?;
         }
         Ok(())
     }
@@ -151,14 +164,14 @@ impl Resolver {
                 // A FOREACH body shares the enclosing scope: it is a bare
                 // clause list (it cannot carry a definition block), so the
                 // same frame -- just the clauses.
-                self.visit_clauses(&mut foreach.clauses)
+                self.visit_clauses(&mut foreach.clauses, false)
             }
             Clause::LoadCSV(load) => self.visit_expr(&mut load.source),
             Clause::CallSubquery(call) => {
                 if call.in_transactions.is_some() {
                     self.has_in_transactions = true;
                 }
-                self.resolve_statement(&mut call.statement)
+                self.resolve_call_body(&mut call.statement)
             }
             // `visit_clauses` routes every call clause through
             // `rewrite_call_clause`, which knows its call form.

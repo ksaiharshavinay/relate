@@ -66,7 +66,7 @@ use relate_parser::{
 /// output-signature mismatches) are raised here, before lowering.
 pub(crate) fn resolve(stmt: &mut Statement) -> Result<()> {
     let mut resolver = Resolver::default();
-    resolver.resolve_block(stmt, true)?;
+    resolver.resolve_block(stmt, true, false)?;
     if resolver.has_definitions && resolver.has_in_transactions {
         return Err(Error::syntax(
             "'CALL { ... } IN TRANSACTIONS' is not supported in combination with 'DEFINE'.",
@@ -136,11 +136,14 @@ pub(super) struct Resolver {
 /// is the root statement's one and only clause (an omitted `YIELD` returns
 /// every column, `YIELD *` and implicit arguments are allowed); a lone call
 /// inside a subquery or a UNION arm is not standalone. The one fact the
-/// call-site validation and the rewrite both read.
+/// call-site validation and the rewrite both read. A call that ends its
+/// enclosing body is `UnitTail`: the body is a unit subquery, so the call's
+/// yielded names stay inside it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CallForm {
     Standalone,
     InQuery,
+    UnitTail,
 }
 
 impl Resolver {
@@ -148,13 +151,26 @@ impl Resolver {
     /// each body first, in order), rewrites its clauses, then recurses
     /// into its UNION arms and NEXT stages (each a fresh frame).
     pub(super) fn resolve_statement(&mut self, stmt: &mut Statement) -> Result<()> {
-        self.resolve_block(stmt, false)
+        self.resolve_block(stmt, false, false)
+    }
+
+    /// [`Resolver::resolve_statement`] for the body of a `CALL { … }`
+    /// clause: a call that ends such a body leaves it a unit subquery.
+    pub(super) fn resolve_call_body(&mut self, stmt: &mut Statement) -> Result<()> {
+        self.resolve_block(stmt, false, true)
     }
 
     /// [`Resolver::resolve_statement`], knowing whether `stmt` is the
     /// compilation unit's root statement (the only block whose lone `CALL`
-    /// is the standalone form).
-    fn resolve_block(&mut self, stmt: &mut Statement, is_root: bool) -> Result<()> {
+    /// is the standalone form) and whether it is a `CALL { … }` body (whose
+    /// trailing call is a unit tail -- unless the body continues into a
+    /// UNION arm or NEXT stage, which carry its columns on).
+    fn resolve_block(
+        &mut self,
+        stmt: &mut Statement,
+        is_root: bool,
+        call_body: bool,
+    ) -> Result<()> {
         self.frames.push(Vec::new());
         let definitions = std::mem::take(&mut stmt.definitions);
         for definition in definitions {
@@ -173,7 +189,8 @@ impl Resolver {
                 stmt.clauses.push(Clause::Return(bare_return(items)));
             }
         } else {
-            self.visit_clauses(&mut stmt.clauses)?;
+            let unit_tail = call_body && stmt.union.is_none() && stmt.next.is_none();
+            self.visit_clauses(&mut stmt.clauses, unit_tail)?;
         }
         // A brace-wrapped statement's definitions do not escape its
         // braces: the UNION arms and NEXT stages chained *after* a
