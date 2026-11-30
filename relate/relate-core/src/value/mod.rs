@@ -871,7 +871,7 @@ fn guarded_container(
 }
 
 /// Render a 128-bit UUID value as the canonical lowercase hyphenated
-/// string (8-4-4-4-12, CIP-246 / RFC 4122).
+/// string (8-4-4-4-12, CIP-246 / RFC 9562).
 pub fn uuid_hyphenated(u: u128) -> String {
     let hex = format!("{u:032x}");
     format!(
@@ -884,7 +884,7 @@ pub fn uuid_hyphenated(u: u128) -> String {
     )
 }
 
-/// Parse an RFC-4122-shaped UUID string (case-insensitive, hyphens
+/// Parse an RFC 9562-shaped UUID string (case-insensitive, hyphens
 /// required, 8-4-4-4-12 groups) into its 128-bit value. `None` on any
 /// non-conforming input, mirroring Java's `UUID.fromString` strictness
 /// (CIP-246).
