@@ -32,6 +32,11 @@ pub(crate) const GQLSTATUS_UNSUPPORTED_ADMINISTRATION_COMMAND: &str = "51N27";
 /// namespace (ADR-0116 §9).
 pub(crate) const GQLSTATUS_WRITE_ON_READ_ONLY: &str = "42N18";
 
+/// The GQLSTATUS of a write in READ access mode (ADR-0742): Neo4j's
+/// access-rule-violation class, the same documented code the absent-
+/// parameter condition carries.
+pub(crate) const GQLSTATUS_ACCESS_MODE: &str = "42N02";
+
 /// The GQLSTATUS of an engine-internal failure.
 pub(crate) const GQLSTATUS_INTERNAL: &str = "50N42";
 
@@ -149,13 +154,15 @@ nested_error_classes! {
     /// A write against the read-only `system_ontologies` namespace
     /// (ADR-0116 §9).
     WriteOnReadOnlyAccessDatabase,
+    /// A write in READ access mode (ADR-0742).
+    AccessMode,
     /// An unknown database (`DatabaseNotFound:`).
     DatabaseNotFound,
     /// A transaction-state failure (`TransactionError:`).
     TransactionError,
     // The schema/DDL condition tokens. They name a failure kind whose
     // documented GQLSTATUS differs from its openCypher class; unlike the
-    // ten class tokens above they are not part of the bindings' class
+    // eleven class tokens above they are not part of the bindings' class
     // vocabulary (see [`Self::binding_class`]).
     /// A constraint with the same name already exists (`22N67`).
     ConstraintAlreadyExists,
@@ -203,6 +210,7 @@ impl NestedErrorClass {
             | NestedErrorClass::SemanticError
             | NestedErrorClass::UnsupportedAdministrationCommand
             | NestedErrorClass::WriteOnReadOnlyAccessDatabase
+            | NestedErrorClass::AccessMode
             | NestedErrorClass::DatabaseNotFound
             | NestedErrorClass::TransactionError => Some(self.as_str()),
             NestedErrorClass::ConstraintAlreadyExists
@@ -276,6 +284,7 @@ pub(crate) fn stringly_gql_status(
             GQLSTATUS_UNSUPPORTED_ADMINISTRATION_COMMAND
         }
         Some(NestedErrorClass::WriteOnReadOnlyAccessDatabase) => GQLSTATUS_WRITE_ON_READ_ONLY,
+        Some(NestedErrorClass::AccessMode) => GQLSTATUS_ACCESS_MODE,
         Some(NestedErrorClass::SyntaxError) => GQLSTATUS_SYNTAX,
         // The schema/DDL condition tokens carry their documented code.
         Some(NestedErrorClass::ConstraintAlreadyExists) => GQLSTATUS_CONSTRAINT_DUPLICATED_NAME,
@@ -309,6 +318,43 @@ pub(crate) fn stringly_gql_status(
             | NestedErrorClass::SemanticError
             | NestedErrorClass::TransactionError,
         ) => GQLSTATUS_GENERAL,
+    }
+}
+
+/// The Neo4j status code a nested class carries instead of the
+/// `Semantic`/`Execution` family's `SemanticError` default (ADR-0502 §2):
+/// the coded exceptions, one row per class, kept here beside
+/// [`stringly_gql_status`] so a new nested class decides both of its
+/// codes in this module — the module that owns the vocabulary.
+/// `None` for every class that keeps the family default — the group
+/// named, not wildcarded, so a future variant forces its own decision
+/// here too.
+pub(crate) fn nested_own_code(nested: NestedErrorClass) -> Option<&'static str> {
+    match nested {
+        NestedErrorClass::EntityNotFound => Some(crate::classification::ENTITY_NOT_FOUND_CODE),
+        NestedErrorClass::AccessMode => Some(crate::classification::ACCESS_MODE_CODE),
+        NestedErrorClass::ConstraintVerificationFailed
+        | NestedErrorClass::ArgumentError
+        | NestedErrorClass::ProcedureError
+        | NestedErrorClass::SyntaxError
+        | NestedErrorClass::SemanticError
+        | NestedErrorClass::UnsupportedAdministrationCommand
+        | NestedErrorClass::WriteOnReadOnlyAccessDatabase
+        | NestedErrorClass::DatabaseNotFound
+        | NestedErrorClass::TransactionError
+        | NestedErrorClass::ConstraintAlreadyExists
+        | NestedErrorClass::EquivalentConstraintAlreadyExists
+        | NestedErrorClass::ConstraintConflict
+        | NestedErrorClass::ConstraintNotFound
+        | NestedErrorClass::DependentConstraintManagedIndividually
+        | NestedErrorClass::DuplicatedIndexName
+        | NestedErrorClass::IndexAlreadyExists
+        | NestedErrorClass::EquivalentSchemaRuleAlreadyExists
+        | NestedErrorClass::IncompatibleGraphTypeDependence
+        | NestedErrorClass::IndexDoesNotExist
+        | NestedErrorClass::IndexStillPopulating
+        | NestedErrorClass::SystemDatabaseRequired
+        | NestedErrorClass::ElementIdUnexpectedFormat => None,
     }
 }
 

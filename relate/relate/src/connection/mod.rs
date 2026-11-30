@@ -53,6 +53,22 @@ fn log_logical_bytes(shared: &Shared) {
     eprintln!("logical-bytes {}", shared.total_used_bytes());
 }
 
+/// A connection's access mode (ADR-0742): what the plan gate refuses.
+/// `Read` refuses a write, read-write or schema statement — before any
+/// work is done — with `Neo.ClientError.Statement.AccessMode`;
+/// `Write` (the default) refuses nothing. A surface resolves the
+/// effective mode per request, the way a statement budget is resolved
+/// (ADR-0692), and hands it to [`Connection::set_access_mode`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AccessMode {
+    /// Every statement's plan must classify `r` (the `mode: "r"` of a
+    /// Bolt transaction or session).
+    Read,
+    /// No statement is refused by the access mode (the default).
+    #[default]
+    Write,
+}
+
 /// A connection sharing the database graph.
 ///
 /// Reads pin `commit_ts` and capture schema under a short publication guard (ADR-0094). Writes execute on a
@@ -100,6 +116,12 @@ pub struct Connection {
     /// (ADR-0692); `None` (the default) is no bound. The surfaces set it
     /// per statement from their policy and the request.
     statement_timeout: Option<relate_core::deadline::Limit>,
+    /// The connection's access mode (ADR-0742): the plan gate refuses
+    /// every non-`r` statement while it is `Read`. A surface resolves the
+    /// effective mode per request, like the statement budget; the default
+    /// `Write` refuses nothing, so a surface that never sets it is
+    /// unaffected.
+    pub(crate) access_mode: AccessMode,
     /// How many times this connection has spawned its worker. One across
     /// every later statement, including after a caught worker panic.
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -129,6 +151,7 @@ pub(crate) fn fresh(inner: Arc<Shared>, namespace: Namespace) -> Connection {
         #[cfg(not(target_arch = "wasm32"))]
         caller_stack_asserted: false,
         statement_timeout: None,
+        access_mode: AccessMode::Write,
         #[cfg(all(test, not(target_arch = "wasm32")))]
         worker_spawns: 0,
         #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -282,6 +305,31 @@ impl Connection {
     /// answer): the one place the budget/requested split is owned.
     pub fn set_statement_limit(&mut self, limit: Option<relate_core::deadline::Limit>) {
         self.statement_timeout = limit.filter(|limit| !limit.budget.is_zero());
+    }
+
+    /// Refuse writes on this connection (ADR-0742): under
+    /// [`AccessMode::Read`] the plan gate refuses a write, read-write or
+    /// schema statement — before any work is done, `EXPLAIN`/`PROFILE`
+    /// included — with `Neo.ClientError.Statement.AccessMode`.
+    /// [`AccessMode::Write`] (the default) refuses nothing.
+    ///
+    /// A surface resolves the effective mode per request — the mode a
+    /// transaction's `BEGIN` carried while the transaction is open, the
+    /// request's own otherwise — and hands the answer here, the same
+    /// per-request resolution as the statement budget (ADR-0692). A
+    /// caller that never sets it keeps the default.
+    ///
+    /// ```
+    /// # use relate::{AccessMode, Database};
+    /// let db = Database::open(":memory:").unwrap();
+    /// let mut conn = db.connect().unwrap();
+    /// conn.set_access_mode(AccessMode::Read);
+    /// let refused = conn.query("CREATE (:N)").unwrap_err();
+    /// assert!(refused.to_string().contains("read access mode"));
+    /// assert_eq!(conn.query("RETURN 1 AS n").unwrap().rows.len(), 1);
+    /// ```
+    pub fn set_access_mode(&mut self, mode: AccessMode) {
+        self.access_mode = mode;
     }
 
     /// The statement budget set by [`Self::set_statement_timeout`].

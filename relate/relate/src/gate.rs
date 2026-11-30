@@ -286,6 +286,13 @@ impl Connection {
         // run — the metadata is per statement, never cached.
         let mut is_write_proc = |name: &str| call_is_write(&self.inner.graph, name);
         let qtype = query_type(logical, &mut is_write_proc);
+        // ADR-0742: the READ access-mode gate — the second state-reading
+        // gate, beside the mixing gate below: a connection armed `Read`
+        // refuses every plan type but `r` (a write, a read-write or a
+        // schema command) before any work is done, EXPLAIN/PROFILE
+        // included (plan-based, like its siblings). Reads nothing else:
+        // the transaction-mixing history keeps its own state.
+        passes(self.access_mode_gate_error(qtype, namespace))?;
         // The statement's transaction-mixing class (ADR-0667), then the
         // mixing gate that reads it against the open transaction's
         // history at the sequence's tail — the one gate that reads
@@ -323,6 +330,17 @@ impl Connection {
     fn transaction_gate_error(&self, logical: &LogicalPlan) -> Option<Error> {
         (self.in_transaction() && relate_planner::plan_contains_in_transactions(logical))
             .then(ce_messages::call_in_transactions_implicit_only)
+    }
+
+    /// ADR-0742: the READ access-mode gate — a connection armed
+    /// [`crate::AccessMode::Read`] refuses every plan type but `r` (a
+    /// write, a read-write or a schema command) with the AccessMode
+    /// error, naming the namespace the statement was routed to. The one
+    /// access-mode decision point: every statement's admission runs
+    /// through this gate, so no dispatch path can skip it.
+    fn access_mode_gate_error(&self, qtype: QueryType, namespace: Namespace) -> Option<Error> {
+        (self.access_mode == crate::AccessMode::Read && qtype != QueryType::Read)
+            .then(|| ce_messages::write_in_read_access_mode(namespace.as_str()))
     }
 
     /// ADR-0667: the transaction-mixing gate — the one gate that reads

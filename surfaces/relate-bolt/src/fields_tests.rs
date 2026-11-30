@@ -32,6 +32,44 @@ fn extra_str_treats_empty_and_non_strings_as_absent() {
     assert_eq!(extra_str(&fields, 0, "absent"), None);
 }
 
+/// The `mode` decoder's whole value table (ADR-0742): `"r"`/`"w"` map,
+/// absent and null are the `w` default, and every other shape or spelling
+/// is the one malformed exit — never a silent fallback.
+#[test]
+fn access_mode_maps_only_the_two_wire_spellings() {
+    let mode = |value: Pack| vec![Pack::Map(vec![(Pack::String("mode".into()), value)])];
+    assert_eq!(
+        access_mode(&mode(Pack::String("r".into())), 0),
+        Ok(relate::AccessMode::Read)
+    );
+    assert_eq!(
+        access_mode(&mode(Pack::String("w".into())), 0),
+        Ok(relate::AccessMode::Write)
+    );
+    assert_eq!(access_mode(&[], 0), Ok(relate::AccessMode::Write));
+    assert_eq!(
+        access_mode(&mode(Pack::Null), 0),
+        Ok(relate::AccessMode::Write)
+    );
+    for bad in [
+        Pack::String("read".into()),
+        Pack::String("".into()),
+        Pack::Int(1),
+        Pack::Bool(true),
+    ] {
+        let expected = match &bad {
+            Pack::String(spelling) => {
+                format!("unsupported extra value for mode: {spelling:?} (must be the String \"r\" or \"w\")")
+            }
+            other => format!(
+                "unsupported extra value for mode: {} (must be the String \"r\" or \"w\")",
+                other.kind_name()
+            ),
+        };
+        assert_eq!(access_mode(&mode(bad), 0), Err(expected));
+    }
+}
+
 #[test]
 fn db_name_falls_back_to_the_home_database() {
     assert_eq!(db_name(&[], 2), HOME_DATABASE);
