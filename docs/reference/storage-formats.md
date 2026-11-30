@@ -73,6 +73,7 @@ The rename changes names, not stored bytes. A store's marker files
 (`.cypherlite.lock`, `.cypherlite.writer`), the markdown vault's
 `.relate/` sidecar (with its `.relate/schema/` mirror), and the
 `MDBWAL01` / `MDBWAL02` / `MDBCLB01` magics keep their exact spelling and
-bytes, so every store written by v0.8.0 through v0.16.x opens unchanged
+bytes (`MDBWAL03` / `MDBWAL04` join them as the segment magics newer builds
+write), so every store written by v0.8.0 through v0.16.x opens unchanged
 ([ADR-0517 §4](../adr/0517-rename-to-relate.md)). They deliberately carry
 the old product spelling as frozen compatibility markers.

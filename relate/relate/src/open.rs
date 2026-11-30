@@ -452,7 +452,7 @@ impl Database {
         // ADR-0120 §2/§4: the loaded document is the store's ontology
         // state. It drives the WAL segment magic explicitly (over the
         // scanned active segment's default); no document keeps today's
-        // behavior exactly: MDBWAL01. The document stays the sole stored
+        // behavior exactly: MDBWAL03. The document stays the sole stored
         // source of truth — no `system_ontologies` graph is derived from
         // it (ADR-0229 §3) — but it still must parse: open surfaces a
         // corrupt or hand-crafted record here instead of deferring the

@@ -13,7 +13,7 @@ fn sharded_checkpoint_roundtrips() {
     let m = snapshot::native::read_manifest_for_test(&store)
         .unwrap()
         .unwrap();
-    assert_eq!(m.format_version, 5);
+    assert_eq!(m.format_version, 7);
     assert!(!m.node_parts.is_empty());
     assert!(m.node_parts[0].path.starts_with("nodes/"));
     assert!(snapshot_data_bytes(&store).unwrap() > 0);
@@ -120,5 +120,63 @@ fn old_manifest_without_codec_is_parquet() {
         .unwrap()
         .unwrap();
     assert_eq!(m.codec, SnapshotCodecKind::Parquet);
-    assert_eq!(m.format_version, 5);
+    assert_eq!(m.format_version, 7);
+}
+
+#[test]
+fn a_pre_packed_wide_manifest_rewrites_every_part_at_the_next_checkpoint() {
+    // ADR-0735: manifest 5/6 is the wide pair before packed vectors. Its
+    // parts may still hold element-wise vectors, and a checkpoint rewrites
+    // only dirty windows — so the one upgrade to 7/8 must rewrite every
+    // part, exactly as the legacy-to-wide upgrade does (ADR-0553).
+    let store = memory_store();
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    g.set_next_node_id(0);
+    g.create_node(vec!["A".into()], Default::default()).unwrap();
+    g.set_next_node_id(300_000);
+    g.create_node(vec!["B".into()], Default::default()).unwrap();
+    let mut wal = Wal::memory();
+    let ts = commit_open_write(&g, &mut wal);
+    snapshot::native::checkpoint_at_with_bytes(&store, &g, wal.lsn, ts, 1, None).unwrap();
+    let before = snapshot::native::read_manifest_for_test(&store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.format_version, 7);
+    assert_eq!(before.node_parts.len(), 2);
+
+    // Steady state: an unchanged checkpoint keeps every part.
+    snapshot::native::checkpoint_at_with_bytes(&store, &g, wal.lsn, ts, 1, None).unwrap();
+    let steady = snapshot::native::read_manifest_for_test(&store)
+        .unwrap()
+        .unwrap();
+    let paths = |m: &crate::Manifest| {
+        m.node_parts
+            .iter()
+            .map(|p| p.path.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths(&steady), paths(&before));
+
+    // The same store as a pre-packed wide manifest: version 5.
+    let raw = snapshot::get_object(&store, "manifest.json").unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    manifest["format_version"] = serde_json::Value::from(5);
+    snapshot::put_object(
+        &store,
+        "manifest.json",
+        &serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    snapshot::native::checkpoint_at_with_bytes(&store, &g, wal.lsn, ts, 1, None).unwrap();
+    let after = snapshot::native::read_manifest_for_test(&store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.format_version, 7);
+    assert!(
+        paths(&after).iter().all(|p| !paths(&before).contains(p)),
+        "every part was rewritten into a fresh generation: {:?} vs {:?}",
+        paths(&before),
+        paths(&after)
+    );
 }
