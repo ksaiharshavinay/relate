@@ -38,8 +38,10 @@
 //!
 //! # Threading
 //!
-//! `execute` / `execute_arrow` release the GIL (`py.detach`) around the
-//! Rust engine call, so other Python threads make progress while a query runs.
+//! The GIL is released (`py.detach`) around every long engine call — the
+//! query engine call (`execute` / `execute_arrow`), the store open, the
+//! checkpoint behind `flush` / `close`, and the in-memory-graph teardown —
+//! so other Python threads make progress while any of them runs.
 //! A `Database` is thread-affine (the DB-API `threadsafety` level is 1: module
 //! shareable, connections not): it records the thread that opened it and every
 //! engine access from another thread fails with a typed
@@ -347,16 +349,17 @@ impl Database {
     /// Checkpoint one engine handle, mapping the engine error — the one
     /// spelling of the checkpoint call, used by `flush`, `reset` and `close`.
     /// The engine itself no-ops read-only stores; `Drop` is the exception
-    /// (no GIL, so no error mapping).
+    /// (no GIL, so no error mapping). The snapshot write runs with the GIL
+    /// released (GH #1017): it touches no Python state.
     fn checkpoint_of(engine: &EngineHandles, py: Python<'_>) -> PyResult<()> {
-        engine
-            .db
-            .checkpoint_if_writable()
+        py.detach(|| engine.db.checkpoint_if_writable())
             .map_err(|e| relate_err_to_py(py, &e))
     }
 
     /// Checkpoint the live store after the affinity and closed checks — the
-    /// policy for `flush` and `reset`, which refuse a closed store.
+    /// `flush` policy, which refuses a closed store. (`reset` spells its own
+    /// shape: refuse through the handle accessors, then checkpoint the taken
+    /// handles so the teardown runs off the GIL, GH #1017.)
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
         Self::checkpoint_of(self.engine(py)?, py)
     }
@@ -458,10 +461,17 @@ impl Database {
                 .map_err(|e| relate_err_to_py(py, &e))?,
             ..OpenOptions::with_mode(open_mode(read_only))
         };
-        let engine = EngineHandles::open(&path, options.clone(), |db| {
-            db.connect_namespace(&namespace)
-        })
-        .map_err(|e| relate_err_to_py(py, &e))?;
+        // The open loads the whole store; it runs with the GIL released
+        // (GH #1017) — the handles carry no Python state, and `detach` runs
+        // on the calling thread, so the owner record below is still this
+        // thread's id.
+        let engine = py
+            .detach(|| {
+                EngineHandles::open(&path, options.clone(), |db| {
+                    db.connect_namespace(&namespace)
+                })
+            })
+            .map_err(|e| relate_err_to_py(py, &e))?;
         Ok(Database {
             engine: Some(engine),
             path,
@@ -629,6 +639,9 @@ impl Database {
         self.check_owner_thread(py)?;
         if let Some(engine) = self.engine.take() {
             Self::checkpoint_of(&engine, py)?;
+            // Freeing the in-memory graph touches no Python state; keep the
+            // GIL released for the teardown too (GH #1017).
+            py.detach(move || drop(engine));
         }
         Ok(())
     }
@@ -645,16 +658,28 @@ impl Database {
         // namespace; read it (typed, no string round trip) before reopening.
         // The handle accessors carry the affinity and closed checks.
         let namespace = self.lock_conn(py)?.namespace();
-        self.checkpoint(py)?;
-        // Drop the old handles before reopening: a second writable open of the
-        // same store is refused by the writer lease (ADR-0136).
-        self.engine = None;
+        // Take the handles once — the accessor above already refused a closed
+        // store — then checkpoint and free them off the GIL, the same
+        // teardown shape as `close`. The old handles must be gone before the
+        // reopen: a second writable open of the same store is refused by the
+        // writer lease (ADR-0136). Neither the teardown nor the reopen
+        // touches Python state, and `detach` stays on the calling thread
+        // (GH #1017).
+        let old = self
+            .engine
+            .take()
+            .expect("engine live: the handle accessor refused a closed store");
+        Self::checkpoint_of(&old, py)?;
+        py.detach(move || drop(old));
         // The construction-time open request rides the reopen: a reset
         // keeps the mode and the dialect (ADR-0719) the caller asked for.
-        let engine = EngineHandles::open(&self.path, self.options.clone(), |db| {
-            db.connect_typed(namespace)
-        })
-        .map_err(|e| relate_err_to_py(py, &e))?;
+        let engine = py
+            .detach(|| {
+                EngineHandles::open(&self.path, self.options.clone(), |db| {
+                    db.connect_typed(namespace)
+                })
+            })
+            .map_err(|e| relate_err_to_py(py, &e))?;
         self.engine = Some(engine);
         Ok(())
     }
