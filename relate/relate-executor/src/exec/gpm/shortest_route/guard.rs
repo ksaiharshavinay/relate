@@ -200,6 +200,13 @@ pub(super) struct Shape<'p> {
 /// a clause-level one of the function spellings, rides the search (see
 /// [`super::filters::PathFilter`]); a keyword selector's clause-level one
 /// is a post-filter of the selected paths.
+///
+/// A selector-less pattern stays on GPM unless the consumer is an
+/// existence probe (`probe_search`): the probe reads only whether one
+/// trail exists, and with the hop minimum at most one the single
+/// shortest trail decides that — a first arrival repeats no node and
+/// no relationship, so it is a trail whenever one exists in bounds.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn route_shape<'p>(
     path: &'p PathPattern,
     filters: &'p GpmFilters,
@@ -208,6 +215,7 @@ pub(super) fn route_shape<'p>(
     row: &Row,
     params: &BTreeMap<String, Value>,
     spelling: Spelling,
+    probe_search: bool,
 ) -> Option<Shape<'p>> {
     // The route takes the `None`, `WALK` and `TRAIL` path modes only — the
     // vocabulary decoded once, here. An explicit `WALK` (whose longer
@@ -221,28 +229,35 @@ pub(super) fn route_shape<'p>(
     if match_mode != MatchMode::DifferentRelationships || !used.is_empty() {
         return None;
     }
-    let selection = match path.selector.as_ref()? {
-        PathSelector::AnyShortest => Selection::Single,
-        PathSelector::AllShortest => Selection::AllShortest,
+    let selection = match path.selector.as_ref() {
+        Some(PathSelector::AnyShortest) => Selection::Single,
+        Some(PathSelector::AllShortest) => Selection::AllShortest,
         // The count may arrive as a parameter: the plan cache's
         // auto-parameterization turns a literal `SHORTEST 1` into one, so
         // it resolves through the canonical count helper. A count that
         // does not resolve (or is zero) stays on GPM, which owns the
         // selector's count errors.
-        PathSelector::Shortest {
+        Some(PathSelector::Shortest {
             count: Some(count),
             group,
-        } => {
+        }) => {
             let n = resolve_gpm_count(Some(count), 1, params).ok()?;
             counted(n, *group)?
         }
         // `ANY k` keeps the `k` shortest, as `SHORTEST k` does (the
         // selector's own reading); `ANY` alone stays on GPM.
-        PathSelector::Any(Some(count)) => {
+        Some(PathSelector::Any(Some(count))) => {
             let n = resolve_gpm_count(Some(count), 1, params).ok()?;
             counted(n, false)?
         }
-        PathSelector::Shortest { .. } | PathSelector::Any(_) | PathSelector::All => return None,
+        Some(PathSelector::Shortest { .. } | PathSelector::Any(_) | PathSelector::All) => {
+            return None
+        }
+        // The probe's reachability reading of a selector-less pattern
+        // (see the guard's doc): the single shortest trail, under the
+        // keyword spelling the pattern already carries.
+        None if probe_search => Selection::Single,
+        None => return None,
     };
     if explicit_walk && selection.counted().is_some() {
         return None;

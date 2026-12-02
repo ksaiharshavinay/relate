@@ -57,6 +57,7 @@ fn guard_accepts_with(cypher: &str, used: &UsedSet, row: &Row) -> bool {
         row,
         &BTreeMap::new(),
         Spelling::of(&path),
+        false,
     )
     .is_some()
 }

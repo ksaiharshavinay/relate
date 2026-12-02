@@ -8,7 +8,7 @@
 
 use crate::UsedSet;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use relate_core::{Result, Value};
 use relate_ir::{
@@ -16,7 +16,7 @@ use relate_ir::{
 };
 
 use crate::ctx::ExecCtx;
-use crate::eval::eval;
+use crate::eval::{eval, expr_vars};
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::resolved_endpoints_exist;
 use crate::row::Row;
@@ -26,6 +26,7 @@ use super::one_path::{match_one_path, PathFilters};
 use super::pattern_policies::MatchTail;
 use super::pushdown::{flatten_and_owned, match_scope, FoldedReturn, Residual};
 use super::rider::{PathProbe, Rider};
+use super::scope::for_each_pattern_bound_name;
 
 /// What the existence probe counts as a hit — the two shapes it serves:
 /// every complete binding (a multi-pattern `EXISTS { MATCH … }`), or the
@@ -168,7 +169,8 @@ fn seek(
     // engine choice (LABS-161: the first-hop rel seek narrows the
     // probe's walk the same way it narrows every classic match's; a Gone
     // seek probes false).
-    let probe = PathProbe::new(&accept, &halt, &patterns[idx]);
+    let route_search = probe_route_search(patterns, idx, &row, residual, pred);
+    let probe = PathProbe::new(&accept, &halt, &patterns[idx], route_search);
     let mut rider = Some(Rider::Probe(&probe));
     // The probe's tail is the carry (`MatchTail::Carry`,
     // pattern_policies): the named fact that a probe route never reduces
@@ -189,6 +191,78 @@ fn seek(
         MatchTail::Carry,
     )?;
     Ok(halt.get())
+}
+
+/// Whether the probe at `patterns[idx]` may be answered by the shortest
+/// route's reachability reading instead of the trail enumeration. The
+/// probe reads only whether one trail exists, and with the pattern's
+/// hop minimum at most one the shortest trail decides that — but only
+/// when the verdict cannot depend on which trail the search offers.
+/// Each condition is load-bearing:
+///
+/// - the pattern is the probe's last: an earlier pattern's accepted
+///   binding feeds the next pattern's walk, which may need a different
+///   trail than the shortest one;
+/// - both endpoints are bound to nodes in the entering row: the route's
+///   one partition is the bound pair, and a free end asks a different
+///   question (the walk answers those);
+/// - no other name the pattern binds is bound in the entering row: the
+///   walk honors an entering binding as a pin (a bound path, element or
+///   group variable must equal what the walk binds), and the route has
+///   no pinning to honor. The route's own guard declines element and
+///   group pins too, and a pinned path name cannot be built by the
+///   planner today — that part of the check is insurance;
+/// - every name the residual conjuncts and the counted expression read
+///   is bound in the entering row, so their verdict on the one offered
+///   row is their verdict on every trail.
+///
+/// The route's own guard stays the authority on the pattern's shape;
+/// this gate certifies only the probe's reading of the answer.
+fn probe_route_search(
+    patterns: &[PathPattern],
+    idx: usize,
+    row: &Row,
+    residual: &Residual<'_>,
+    pred: ExistencePred<'_>,
+) -> bool {
+    if idx + 1 != patterns.len() {
+        return false;
+    }
+    let pattern = &patterns[idx];
+    let Some((start, end)) = pattern.boundary_nodes() else {
+        return false;
+    };
+    let mut endpoints: HashSet<String> = HashSet::new();
+    for node in [start, end] {
+        match &node.variable {
+            Some(var) => {
+                if !matches!(row.get_name(var), Some(Value::Node(_))) {
+                    return false;
+                }
+                var.with_str(|text| {
+                    endpoints.insert(text.to_string());
+                });
+            }
+            None => return false,
+        }
+    }
+    let mut pinned = false;
+    for_each_pattern_bound_name(pattern, &mut |name| {
+        if !endpoints.contains(name) && row.contains_key(name) {
+            pinned = true;
+        }
+    });
+    if pinned {
+        return false;
+    }
+    let mut reads = HashSet::new();
+    for conjunct in residual.conjuncts {
+        expr_vars(conjunct, &mut reads);
+    }
+    if let ExistencePred::Counted(expr) = pred {
+        expr_vars(expr, &mut reads);
+    }
+    reads.iter().all(|name| row.contains_key(name.as_str()))
 }
 
 struct PlainMatch<'a> {
@@ -422,11 +496,15 @@ pub(crate) fn probe_multi_pattern_exists(
 #[cfg(test)]
 mod threshold_tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
-    use relate_core::Value;
-    use relate_ir::{BinaryOp, Expr};
+    use relate_core::{Node, Path, PropertyMap, Value};
+    use relate_ir::{BinaryOp, Direction, Expr, NodePattern, PatternElement, RelPattern};
+    use relate_names::SmallName;
 
-    use super::counted_existence;
+    use super::super::pushdown::Residual;
+    use super::{counted_existence, probe_route_search, ExistencePred, PathPattern};
+    use crate::row::Row;
 
     fn count_cmp(op: BinaryOp, bound: Expr) -> Expr {
         Expr::Binary {
@@ -475,5 +553,86 @@ mod threshold_tests {
         assert!(counted_existence(&gt_param, &params("other", Value::Int(0))).is_none());
         assert!(counted_existence(&gt_param, &params("zero", Value::String("0".into()))).is_none());
         assert!(counted_existence(&gt_param, &no_params()).is_none());
+    }
+
+    /// The route gate declines when the entering row already binds the
+    /// pattern's path name: the walk would honor the binding as a pin
+    /// and the route cannot. The planner rejects the shape end to end,
+    /// so this hand-built call is the pin's only direct coverage.
+    #[test]
+    fn route_search_declines_a_bound_path_name() {
+        let node = |variable: &str| NodePattern {
+            variable: Some(SmallName::from_name(variable)),
+            ..NodePattern::anonymous()
+        };
+        let rel = RelPattern {
+            variable: None,
+            types: Vec::new(),
+            type_expr: None,
+            direction: Direction::Outgoing,
+            properties: None,
+            prop_keys: Vec::new(),
+            var_length: true,
+            min_hops: 0,
+            max_hops: Some(200),
+            where_clause: None,
+            quantified: false,
+            legacy_type_separator: false,
+        };
+        let pattern = |variable: Option<&str>| PathPattern {
+            variable: variable.map(SmallName::from_name),
+            subpath_variable: None,
+            elements: vec![
+                PatternElement::Node(node("a")),
+                PatternElement::Relationship(rel.clone()),
+                PatternElement::Node(node("b")),
+            ],
+            nodes: vec![node("a"), node("b")],
+            rels: vec![rel.clone()],
+            where_clause: None,
+            mode: None,
+            selector: None,
+            is_shortest_path_function: false,
+        };
+        let node_value = |id: i64| {
+            Value::Node(Arc::new(Node {
+                id,
+                labels: Arc::new(Vec::new()),
+                properties: Arc::new(PropertyMap::new()),
+            }))
+        };
+        let residual = Residual::empty();
+        // Both endpoints bound to nodes and nothing read: the unnamed
+        // pattern certifies.
+        let row = Row::from_iter(vec![
+            ("a".to_string(), node_value(1)),
+            ("b".to_string(), node_value(2)),
+        ]);
+        assert!(probe_route_search(
+            &[pattern(None)],
+            0,
+            &row,
+            &residual,
+            ExistencePred::Any
+        ));
+        // Binding the path name `p` in the entering row declines it.
+        let row = Row::from_iter(vec![
+            ("a".to_string(), node_value(1)),
+            ("b".to_string(), node_value(2)),
+            (
+                "p".to_string(),
+                Value::Path(Arc::new(Path {
+                    nodes: Vec::new(),
+                    rels: Vec::new(),
+                })),
+            ),
+        ]);
+        assert!(!probe_route_search(
+            &[pattern(Some("p"))],
+            0,
+            &row,
+            &residual,
+            ExistencePred::Any
+        ));
     }
 }

@@ -35,6 +35,8 @@ use early::{early_predicates, EarlyPredicates};
 use emit::StateSink;
 use qpp::gpm_expand_quantified;
 use shortest_route::match_shortest_route;
+#[cfg(test)]
+pub(crate) use shortest_route::take_route_runs;
 pub(crate) use shortest_route::{fold_shortest_route, RouteCaches};
 use sink::MatchedSink;
 use walk::gpm_walk_elements;

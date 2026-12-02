@@ -127,6 +127,15 @@ impl<'r, 'a> MatchedSink<'r, 'a> {
         self.residual
     }
 
+    /// Whether this consumer reads only existence, so a selector-less
+    /// quantified path may ride the shortest route's single-path search:
+    /// only a probe whose dispatch certified the reading. Every
+    /// row-keeping consumer answers false, so a plain `MATCH` never
+    /// takes the reachability reading of a selector-less pattern.
+    pub(super) fn route_search(&self) -> bool {
+        matches!(&self.kind, SinkKind::Probe(probe) if probe.route_search)
+    }
+
     /// The cell the consumer raises when it needs no more rows: a probe's
     /// verdict cell, or the collecting arm's cap-full cell. The search
     /// owns reading it (`Route::halted`) — one reader, not a check pasted

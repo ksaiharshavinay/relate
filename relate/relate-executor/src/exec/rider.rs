@@ -130,6 +130,12 @@ pub(crate) struct PathProbe<'a> {
     /// cell: the mounting arm's completion pipeline reads it (the
     /// deferred element predicates run against this pattern).
     pub(crate) pattern: &'a PathPattern,
+    /// Whether the shortest route may answer this probe with its
+    /// reachability reading (the visited-set search in place of the
+    /// trail enumeration) — fixed at construction by the probe dispatch,
+    /// the one place that knows the verdict the probe reads is
+    /// trail-independent (see `exists_probe::probe_route_search`).
+    pub(crate) route_search: bool,
 }
 
 impl<'a> PathProbe<'a> {
@@ -141,11 +147,13 @@ impl<'a> PathProbe<'a> {
         pred: &'a dyn Fn(Row, UsedSet) -> Result<bool>,
         halt: &'a Cell<bool>,
         pattern: &'a PathPattern,
+        route_search: bool,
     ) -> Self {
         PathProbe {
             pred,
             halt,
             pattern,
+            route_search,
         }
     }
 
