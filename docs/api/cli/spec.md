@@ -336,10 +336,11 @@ counters — both are wrong for real statements:
   `ALTER DATABASE … SET DEFAULT LANGUAGE …`, `CREATE GRAPH TYPE …` and the
   preview-gated `CALL db.ontology.set(…)` / `CALL db.ontology.drop()` are
   writes that applied a change and print nothing;
-- a **read-only statement the planner conservatively classifies `w` / `rw`** —
-  a top-level `CALL { … }` with a read-only body, or a bare `LOAD CSV …
-  RETURN` — ran no mutation operator, so it prints nothing too (and a
-  transaction holding only such statements prints no summary).
+- a **read-only statement** — a top-level `CALL { … }` with a read-only
+  body (classified `r`, by its body's branches), or a bare `LOAD CSV …
+  RETURN` (which the planner still classifies `w` / `rw`) — ran no
+  mutation operator, so it prints nothing too (and a transaction holding
+  only such statements prints no summary).
 
 The positive case is the row pipeline feeding a write nothing: `MATCH
 (m:NoSuchLabel) DELETE m CREATE (n:Label {id: 1})` attempts and applies

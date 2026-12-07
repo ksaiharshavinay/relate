@@ -1339,8 +1339,8 @@ work is done** with FAILURE `Neo.ClientError.Statement.AccessMode`,
 message `Writing in read access mode not allowed. Attempted write to
 <db>`, and nothing is written. The
 gate keys on that mutation fact, never the result metadata's `type` (a
-read-only top-level `CALL { … }` classifies `w` as metadata but runs
-unchanged under READ mode; a writing subquery body is refused; a
+read-only top-level `CALL { … }` classifies `r` by its body's branches
+but runs unchanged under READ mode; a writing subquery body is refused; a
 store-registered procedure call runs — a registered procedure is a
 static row table). This is the guarantee official drivers rely on for
 `execute_read` and READ sessions: a reader cannot change the graph. A

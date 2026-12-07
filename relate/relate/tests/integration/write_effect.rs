@@ -1,8 +1,8 @@
 //! ADR-0402 Decision 2: the engine publishes its truthful write effect on the
 //! public `QueryResult`, and the note criterion (`changed_nothing`) reads it.
-//! The engine facts, not the plan's conservative query type and not the
+//! The engine facts, not the plan's query type and not the
 //! mutation counters, decide — so a catalog change (which moves no counter) and
-//! a read the planner classifies as a write (which ran no mutation operator)
+//! a read-only subquery statement (which ran no mutation operator)
 //! both come out right.
 
 use relate::Database;
@@ -49,19 +49,19 @@ fn a_catalog_change_is_a_write_that_applied() {
     assert!(!result.effect.changed_nothing());
 }
 
-/// A read-only statement the planner conservatively routes as a write ran no
-/// mutation operator, so it is a read to the note policy.
+/// A read-only `CALL { … }` statement ran no mutation operator, so it is
+/// a read to the note policy — and the classifier now agrees, because it
+/// aggregates the subquery body instead of counting the clause as a
+/// write outright.
 #[test]
 fn a_read_only_call_subquery_is_a_read_to_the_policy() {
     let db = Database::open(":memory:").unwrap();
     let mut conn = db.connect().unwrap();
     let result = conn.query("CALL { MATCH (n) RETURN n } RETURN n").unwrap();
-    assert!(
-        matches!(
-            result.header.query_type,
-            relate::QueryType::Write | relate::QueryType::ReadWrite
-        ),
-        "the planner classifies a top-level CALL subquery conservatively"
+    assert_eq!(
+        result.header.query_type,
+        relate::QueryType::Read,
+        "a CALL subquery classifies by its body's branches"
     );
     assert!(!result.effect.attempted());
     assert!(!result.effect.changed_nothing());

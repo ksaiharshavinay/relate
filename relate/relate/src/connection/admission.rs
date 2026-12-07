@@ -605,11 +605,15 @@ struct StagedPlan {
 /// one home: no `EXPLAIN`/`PROFILE` preamble, the statement text within
 /// [`MAX_CACHED_STATEMENT_BYTES`] (the memory bound), a read-classified
 /// statement (`r`, and not write-routed — an ontology write procedure can
-/// classify `r`). The session's conservative CALL { … }/FOREACH
-/// exclusions (research note §7) ride the classification itself: the
-/// planner folds a `CALL { … }` subquery as `Access::WRITE` and a
-/// `FOREACH` as a write clause, so neither can classify `r` — the
-/// exclusion is enforced where it is owned, never re-encoded here.
+/// classify `r`, and a read-only `CALL { … } IN TRANSACTIONS` body does
+/// too). The session's conservative FOREACH exclusion
+/// (research note §7) rides the classification itself: the planner folds
+/// a `FOREACH` as a write clause, so it can never classify `r`. A
+/// `CALL { … }` rides the classification the same way — the fold
+/// aggregates the subquery body, so a subquery whose body writes can
+/// never classify `r` either, while a read-only subquery classifies as
+/// the read it is and caches like one — the exclusion is enforced where
+/// it is owned, never re-encoded here.
 /// Writes never insert; a write's commit advances the generation and stamps
 /// the tokens it changed, so a reader whose footprint reads one re-decides
 /// at that stamp, not every reader re-planning. One more exclusion, found

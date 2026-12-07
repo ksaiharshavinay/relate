@@ -317,11 +317,17 @@ impl Connection {
         // statement whose only write is an ontology write procedure
         // (set/drop/apply push redo; `is_write` alone classifies a
         // bare `CALL` as a read because its procedure predicate is
-        // write-blind). Deliberately NOT `plan_calls_write_procedure` with
+        // write-blind) and by a statement carrying `CALL { … } IN
+        // TRANSACTIONS`: its batches commit whether or not the body
+        // writes, and the batched dispatcher refuses the read path, so
+        // a read-only batched body still routes here even though it
+        // classifies `r`. Deliberately NOT `plan_calls_write_procedure` with
         // the full predicate: routing user-registered or other
         // writes-flagged procedures to the write path would change their
         // admission semantics for nothing — they push no redo.
-        let write_route = statement_writes || ontology_schema_update;
+        let write_route = statement_writes
+            || ontology_schema_update
+            || relate_planner::plan_contains_in_transactions(logical);
         Ok(ResultStamp {
             namespace,
             qtype,
@@ -346,9 +352,9 @@ impl Connection {
     /// the namespace the statement was routed to. The key is the
     /// statement's one write-attempt fact (ADR-0402 Decision 2,
     /// `plan_mutates_store`), never the query type: the classifier
-    /// counts a read-only top-level `CALL { … }` and any
-    /// store-registered procedure call as writes (conservative, the
-    /// namespace gates' question), so keying on it would refuse reads.
+    /// counts LOAD CSV and any store-registered procedure call the
+    /// registry flags as writes (conservative, the namespace gates'
+    /// question), so keying on it would refuse reads.
     /// The fact answers for the clauses themselves over the full-descent
     /// walk (a read-only subquery body admits; the dynamic-label compat
     /// writers are refused as the write clauses the front end rewrites
@@ -358,6 +364,18 @@ impl Connection {
     /// The walk runs only under the mode it answers for: the default
     /// `Write` path never pays it. The one access-mode decision point —
     /// every statement's admission runs through this gate.
+    ///
+    /// The Neo4j CE probe note that used to ride the planner fold lives
+    /// here, next to the gate it describes — enforcement is unchanged, so
+    /// it is still true: a live probe of `neo4j:2026.09-community`
+    /// (captured 2026-09-30, pinned in `testdata/ce-errors/neo4j-ce.json`
+    /// as `read_only_call_subquery_*`) shows CE rejects read-only
+    /// top-level `CALL { … }` bodies on a read-only database too — with
+    /// 42N71 at semantic-check time (a query may not conclude with
+    /// `CALL`), before read-only enforcement, while the writing control
+    /// `CALL { CREATE (n) }` reaches execution and fails 42N18. Relate
+    /// reports 42N18 for both shapes: the outcome matches CE, only the
+    /// error code and layer differ for the concluding case.
     fn access_mode_gate_error(&self, logical: &LogicalPlan, namespace: Namespace) -> Option<Error> {
         (self.access_mode == crate::AccessMode::Read && plan_mutates_store(logical))
             .then(|| ce_messages::write_in_read_access_mode(namespace.as_str()))

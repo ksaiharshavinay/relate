@@ -173,13 +173,13 @@ fn a_template_hit_rederives_the_typed_argument_verdict() {
     );
 
     // A parameter exported through a CALL subquery's terminal RETURN.
-    // These statements never enter the plan cache today (the planner's
-    // conservative CALL-subquery write classification fails the insert
-    // gate — an admitted repeat of the identical text below is another
-    // Miss, never a hit), so the pair exercises the cold-compile
-    // rejection the front's export typing gives; the pin walk's RETURN
-    // arm covers the export the same way, for the day the conservative
-    // exclusion lifts.
+    // A read-only subquery classifies as the read it is (the planner
+    // fold aggregates the subquery body), so these statements enter the
+    // plan cache like other reads: the admitted repeat below hits, and
+    // the mistyped run faces that hit — the pin walk's RETURN arm
+    // covers the subquery's export the same way it covers a WITH item,
+    // so the veto re-derives the verdict into the cold compile's
+    // rejection.
     let mut conn = connection();
     let first = common::run_with_params(
         &mut conn,
@@ -194,10 +194,9 @@ fn a_template_hit_rederives_the_typed_argument_verdict() {
     );
     assert_eq!(
         sibling.plan_cache(),
-        PlanCacheOutcome::Miss,
-        "the conservative CALL-subquery classification keeps these out of \
-         the cache today — an admitted repeat never hits; the row documents \
-         why no hit is involved"
+        PlanCacheOutcome::HitRawFastPath,
+        "the read-only subquery's template is cached — the p = 1 run \
+         below faces a real hit"
     );
     assert_compile_time_rejected(
         &mut conn,
@@ -208,14 +207,24 @@ fn a_template_hit_rederives_the_typed_argument_verdict() {
 
     // A list placeholder's elements exported through the subquery's
     // body: the UNWIND source pins the element kind inside the body, the
-    // terminal RETURN's pass-through exports it (also never cached
-    // today — the cold-compile rejection is the front's).
+    // terminal RETURN's pass-through exports it, and the cached
+    // template's hit is vetoed the same way.
     let mut conn = connection();
     let first = common::run(
         &mut conn,
         "CALL { UNWIND ['a'] AS t RETURN t AS x } RETURN toUpper(x) AS v",
     );
     assert_eq!(first.plan_cache(), PlanCacheOutcome::Miss);
+    let sibling = common::run(
+        &mut conn,
+        "CALL { UNWIND ['a'] AS t RETURN t AS x } RETURN toUpper(x) AS v",
+    );
+    assert_eq!(
+        sibling.plan_cache(),
+        PlanCacheOutcome::HitRawFastPath,
+        "the subquery template is cached — the [1] run below faces a \
+         real hit"
+    );
     assert_compile_time_rejected(
         &mut conn,
         "CALL { UNWIND [1] AS t RETURN t AS x } RETURN toUpper(x) AS v",

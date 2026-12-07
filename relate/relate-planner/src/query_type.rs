@@ -84,14 +84,18 @@ impl fmt::Display for QueryType {
 /// The write/schema flags still come from the shared fold
 /// ([`crate::access::plan_access`]): it accumulates read/write/schema
 /// flags over each part's TOP-LEVEL clauses (UNION arms are parts; NEXT
-/// stages recurse), with `WHEN`/`ELSE` branch bodies recursed into — the
-/// same coverage as the ADR-0116 §4 namespace write gate. Schema clauses
+/// stages recurse), with `WHEN`/`ELSE` branch bodies and `CALL { … }`
+/// bodies recursed into — the same coverage as the ADR-0116 §4 namespace
+/// write gate. Schema clauses
 /// (CREATE/DROP INDEX, CREATE/DROP CONSTRAINT, in either their IR or
 /// `Catalog` form) accumulate the fold's schema flag via
 /// [`crate::clause_kind::clause_class`], never its write flag. A `CALL {
-/// … }` subquery counts as a write outright and `FOREACH` bodies via the
-/// shared clause classification, exactly as the namespace gate classifies
-/// them (conservative; see [`crate::access`]). A `CALL` of a
+/// … }` subquery counts as exactly what its body does — a read-only
+/// subquery is a read, and a write in any of its branches (a UNION arm,
+/// a NEXT stage, a nested `CALL { … }`) makes the statement a write —
+/// and `FOREACH` bodies classify via the shared clause classification,
+/// exactly as the namespace gate classifies them (see
+/// [`crate::access`]). A `CALL` of a
 /// writes-flagged procedure is a write: the fold's `CALL` arm sets both
 /// bits from one predicate call (read iff NOT writes-flagged), and
 /// [`crate::namespaces::plan_calls_write_procedure`]'s full-tree sweep,
@@ -133,6 +137,51 @@ mod tests {
 
     fn type_of(cypher: &str) -> QueryType {
         query_type(&plan_of(cypher), &mut |_| false)
+    }
+
+    /// A `CALL { … }` subquery classifies by its body: the fold recurses
+    /// into the body like a `WHEN`/`ELSE` branch, so a subquery that only
+    /// reads is a read — the reported shape, where EXPLAIN stamped a
+    /// read-only `CALL () { … }` statement `rw` — and a write in any
+    /// branch (a UNION arm, a NEXT stage, a nested `CALL { … }`) makes
+    /// the statement a write, split `w`/`rw` by its returned columns
+    /// like any other write.
+    #[test]
+    fn call_subqueries_classify_by_their_bodies() {
+        for cypher in [
+            // The reported statement and its plain-MATCH control.
+            "EXPLAIN MATCH (n:N {id: 'n1'}) RETURN n.id AS id LIMIT 1",
+            "EXPLAIN CALL () { MATCH (n:N {id: 'n1'}) RETURN n.id AS id LIMIT 1 } RETURN id LIMIT 1",
+            "CALL { MATCH (n) RETURN n } RETURN n",
+            "CALL { RETURN 1 AS x } RETURN x",
+            // A parameterized scope: the imported variable changes
+            // nothing about the body's class.
+            "WITH 1 AS x CALL (x) { RETURN x AS y } RETURN y",
+            "MATCH (n) OPTIONAL CALL (n) { RETURN n.name AS nm } RETURN nm",
+            // A UNION of read branches only.
+            "CALL { RETURN 1 AS x UNION RETURN 2 AS x } RETURN x",
+            // A nested read-only subquery.
+            "CALL { CALL { MATCH (n) RETURN n } RETURN n } RETURN n",
+        ] {
+            assert_eq!(type_of(cypher), QueryType::Read, "{cypher}");
+        }
+        for cypher in [
+            "CALL { CREATE (n) }",
+            "CALL { MATCH (n) SET n.x = 1 }",
+            "CALL { MATCH (n) DETACH DELETE n }",
+            // A nested subquery whose body writes.
+            "CALL { CALL { CREATE (n) } }",
+        ] {
+            assert_eq!(type_of(cypher), QueryType::Write, "{cypher}");
+        }
+        for cypher in [
+            "CALL { CREATE (n) RETURN n } RETURN n",
+            "CALL { MATCH (n) DELETE n RETURN 1 AS x } RETURN x",
+            // A UNION of a read branch and a write branch.
+            "CALL { RETURN 1 AS x UNION CREATE (n) RETURN 1 AS x } RETURN x",
+        ] {
+            assert_eq!(type_of(cypher), QueryType::ReadWrite, "{cypher}");
+        }
     }
 
     #[test]
@@ -177,8 +226,8 @@ mod tests {
             "FOREACH (x IN [1] | CREATE (n))",
             // The shared write list counts LOAD CSV as a write outright.
             "LOAD CSV FROM 'file:///f.csv' AS row CREATE (n)",
-            // Conservative, matching the namespace write gate: a top-level
-            // CALL { … } counts as a write outright.
+            // A CALL { … } whose body writes, classified by the body like
+            // the namespace write gate classifies it.
             "CALL { CREATE (n) }",
             "WHEN true THEN { CREATE (n) }",
             // A NEXT chain whose final stage writes and returns nothing.
@@ -200,9 +249,6 @@ mod tests {
             // LOAD CSV is on the shared write list; the RETURN exports the
             // loaded row.
             "LOAD CSV FROM 'file:///f.csv' AS row RETURN row",
-            // A top-level CALL { … } is a write outright even when its body
-            // only reads; the RETURN tail returns columns.
-            "CALL { RETURN 1 AS x } RETURN x",
             // A MERGE pattern's variables are returned columns for
             // `RETURN *`, exactly like CREATE's.
             "MERGE (n:N {id: 1}) RETURN *",

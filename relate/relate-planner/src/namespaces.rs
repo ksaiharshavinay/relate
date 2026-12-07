@@ -22,12 +22,13 @@ use crate::LogicalPlan;
 
 /// The write classifier is a projection of the one shared clause fold
 /// ([`crate::access::plan_access`]): each part's TOP-LEVEL clauses (plus
-/// `NEXT` stages and `WHEN`/`ELSE` branch bodies) only — it deliberately
-/// does NOT descend into `CALL { … }` bodies or expression subqueries,
-/// because the fold already classifies a top-level `CALL { … }` as a
-/// write outright and a read-only `CALL { … }` nested in an
-/// `EXISTS`/`COUNT`/`COLLECT` expression must not reclassify the statement
-/// as a write. Schema (index/constraint DDL) counts as a write here; see
+/// `NEXT` stages, `WHEN`/`ELSE` branch bodies and `CALL { … }` bodies,
+/// which the fold recurses into — a subquery counts as a write only when
+/// one of its branches writes). It deliberately does NOT descend into
+/// expression subqueries: a `CALL { … }` nested in an
+/// `EXISTS`/`COUNT`/`COLLECT` expression is part of its host clause, not
+/// a clause of the fold, so it cannot reclassify the statement as a
+/// write. Schema (index/constraint DDL) counts as a write here; see
 /// [`crate::access::Access::is_write`].
 pub fn is_write(plan: &LogicalPlan) -> bool {
     crate::access::plan_access(plan, &mut |_| false).is_write()
@@ -573,6 +574,22 @@ mod tests {
         ] {
             assert!(!is_write(&plan_of(cypher)), "{cypher}");
         }
+    }
+
+    #[test]
+    fn call_subquery_bodies_classify_by_their_branches() {
+        // The shared fold recurses into a `CALL { … }` body like a
+        // `WHEN`/`ELSE` branch body: the clause is a write only when one
+        // of the body's branches writes, so a read-only subquery no
+        // longer counts as a write to the namespace gates' projection.
+        assert!(!is_write(&plan_of("CALL { MATCH (n) RETURN n } RETURN n")));
+        assert!(!is_write(&plan_of(
+            "CALL { CALL { MATCH (n) RETURN n } RETURN n } RETURN n"
+        )));
+        assert!(is_write(&plan_of("CALL { CREATE (n) }")));
+        assert!(is_write(&plan_of(
+            "CALL { RETURN 1 AS x UNION CREATE (n) RETURN 1 AS x } RETURN x"
+        )));
     }
 
     #[test]

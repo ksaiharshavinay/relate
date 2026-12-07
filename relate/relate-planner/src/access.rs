@@ -8,12 +8,13 @@
 //! Coverage: each part's TOP-LEVEL clauses (UNION arms are parts; NEXT
 //! stages recurse via [`crate::walk_plan_parts`] on plans and
 //! [`crate::walk_query_parts`] on nested branch queries), with
-//! `WHEN`/`ELSE` branch bodies recursed into via [`query_access`] —
-//! deliberately NOT
-//! `CALL { … }` bodies or expression subqueries, because a top-level
-//! `CALL { … }` already counts as a write outright and a read-only
-//! `CALL { … }` nested in an `EXISTS`/`COUNT`/`COLLECT` expression must
-//! not reclassify the statement as a write.
+//! `WHEN`/`ELSE` branch bodies and `CALL { … }` bodies recursed into via
+//! [`query_access`] — a `CALL { … }` counts as exactly what its body's
+//! branches do, so a read-only subquery is a read and a write in any of
+//! its branches makes the clause a write. Deliberately NOT expression
+//! subqueries: a `CALL { … }` nested in an `EXISTS`/`COUNT`/`COLLECT`
+//! expression is part of its host clause, never a clause of this fold,
+//! so it cannot reclassify the statement.
 //!
 //! Distinct from the plan-time `clause_is_write` in `validate.rs`, which
 //! rejects writes inside subquery EXPRESSIONS and so inspects `CALL { … }`
@@ -37,8 +38,8 @@ pub(crate) struct Access {
     /// a `CALL` of a procedure not flagged writes, USE, FINISH, …).
     pub read: bool,
     /// Any write clause (CREATE / MERGE / DELETE / SET / REMOVE / FOREACH /
-    /// LOAD CSV, database / graph-type DDL, a top-level `CALL { … }`, a
-    /// `CALL` of a writes-flagged procedure, …).
+    /// LOAD CSV, database / graph-type DDL, a `CALL { … }` whose body
+    /// writes, a `CALL` of a writes-flagged procedure, …).
     pub write: bool,
     /// Any schema clause (CREATE/DROP INDEX, CREATE/DROP CONSTRAINT, in
     /// either IR or `Catalog` form).
@@ -91,8 +92,9 @@ pub(crate) fn plan_access(
     acc
 }
 
-/// Fold a nested `WHEN`/`ELSE` branch query: its parts and its own NEXT
-/// tail, via the shared [`crate::walk_query_parts`].
+/// Fold a nested query — a `WHEN`/`ELSE` branch query or a `CALL { … }`
+/// subquery body: its parts and its own NEXT tail, via the shared
+/// [`crate::walk_query_parts`].
 fn query_access(query: &Query, is_write_procedure: &mut impl FnMut(&str) -> bool) -> Access {
     let mut acc = Access::default();
     crate::walk_query_parts(query, &mut |part| {
@@ -106,8 +108,8 @@ fn query_access(query: &Query, is_write_procedure: &mut impl FnMut(&str) -> bool
 /// Classify one top-level clause into the fold. A `CALL` yields both bits
 /// from one predicate call; [`crate::query_type::query_type`] still ORs in
 /// [`crate::namespaces::plan_calls_write_procedure`]'s full-tree sweep for
-/// the nested positions this fold skips (`CALL { … }` bodies, expression
-/// subqueries).
+/// the positions this fold skips (expression subqueries and the `CALL`s
+/// nested inside them).
 fn clause_access(clause: &Clause, is_write_procedure: &mut impl FnMut(&str) -> bool) -> Access {
     match clause {
         Clause::Call { name, .. } => {
@@ -118,18 +120,17 @@ fn clause_access(clause: &Clause, is_write_procedure: &mut impl FnMut(&str) -> b
                 ..Access::default()
             }
         }
-        // Outright: the body is not descended into from a top-level walk.
-        // Conservative but not over-rejecting vs Neo4j CE: a live probe of
-        // `neo4j:2026.09-community` (captured 2026-09-30, pinned in
-        // `testdata/ce-errors/neo4j-ce.json` as `read_only_call_subquery_*`)
-        // shows CE rejects read-only top-level `CALL { … }` bodies on a
-        // read-only database too — with 42N71 at semantic-check time (a
-        // query may not conclude with `CALL`), before read-only
-        // enforcement, while the writing control `CALL { CREATE (n) }`
-        // reaches execution and fails 42N18. Relate reports 42N18 for
-        // both shapes: the outcome matches CE, only the error code and
-        // layer differ for the concluding case.
-        Clause::CallSubquery { .. } => Access::WRITE,
+        // The body is folded like a `WHEN`/`ELSE` branch body: the clause
+        // counts as exactly what its branches do — a write in any branch
+        // (a UNION arm, a NEXT stage, a nested `CALL { … }`) sets the
+        // write flag, and a body that only reads leaves the clause a
+        // read. Read-only enforcement does not read this fold: the READ
+        // access-mode gate keys on the executor's full-descent mutation
+        // fact (ADR-0402 Decision 2), which already admits a read-only
+        // body and refuses a writing one, so aggregating the body here
+        // changes only the reported classification and the projections
+        // built on it, never what a read-only connection admits.
+        Clause::CallSubquery { query, .. } => query_access(query, is_write_procedure),
         Clause::Conditional {
             branches,
             else_query,

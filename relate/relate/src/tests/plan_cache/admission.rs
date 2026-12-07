@@ -142,16 +142,55 @@ fn node_texts(node: &crate::PlanNode) -> Vec<String> {
     out
 }
 
-/// `CALL { … }` subqueries and `FOREACH` are the session's conservative
-/// exclusions: they run correctly, repeatedly, without entries.
+/// A read-only `CALL { … }` subquery classifies as the read it is (the
+/// planner fold aggregates the subquery body), so it caches like any
+/// other read: the second run is served the cached plan, and both runs
+/// answer correctly.
 #[test]
-fn call_subqueries_and_foreach_stay_uncached_and_correct() {
+fn read_only_call_subqueries_cache_like_other_reads() {
     let (db, mut c) = users();
     for _ in 0..2 {
         let r = c
             .query("CALL { MATCH (n:User) RETURN n.id AS id } RETURN max(id) AS m")
             .unwrap();
         assert_eq!(rows(&r), vec![vec![Value::Int(3)]]);
+    }
+    let entries = crate::plan_cache::lock(&db.inner);
+    assert_eq!(entries.len(), 1);
+}
+
+/// A read-only `CALL { … } IN TRANSACTIONS` classifies `r` but stays
+/// uncached: its batches commit, so the statement is write-routed, and
+/// insert eligibility refuses write-routed statements.
+#[test]
+fn read_only_batched_call_subqueries_stay_uncached() {
+    let (db, mut c) = users();
+    for _ in 0..2 {
+        let r = c
+            .query(
+                "CALL { MATCH (n:User) RETURN n.id AS id } IN TRANSACTIONS \
+                 RETURN max(id) AS m",
+            )
+            .unwrap();
+        assert_eq!(rows(&r), vec![vec![Value::Int(3)]]);
+    }
+    let entries = crate::plan_cache::lock(&db.inner);
+    assert_eq!(entries.len(), 0);
+}
+
+/// A `CALL { … }` whose body writes, and `FOREACH`, stay uncached: the
+/// classification can never call them reads, so they run correctly,
+/// repeatedly, without entries.
+#[test]
+fn writing_call_subqueries_and_foreach_stay_uncached_and_correct() {
+    let (db, mut c) = users();
+    for _ in 0..2 {
+        let r = c
+            .query("CALL { CREATE (n:Boxed) RETURN 1 AS x } RETURN x")
+            .unwrap();
+        assert_eq!(rows(&r), vec![vec![Value::Int(1)]]);
+        let r = c.query("FOREACH (x IN [1, 2] | CREATE (:Boxed))").unwrap();
+        assert!(rows(&r).is_empty());
     }
     let entries = crate::plan_cache::lock(&db.inner);
     assert_eq!(entries.len(), 0);
